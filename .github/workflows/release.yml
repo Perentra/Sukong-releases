@@ -173,7 +173,8 @@ jobs:
           base="https://github.com/$GITHUB_REPOSITORY/releases/download/$tag"
           notes="$NOTES_INPUT"
           if [ -z "$notes" ] && [ -f "src/docs/releases/$VERSION.md" ]; then
-            notes=$(cat "src/docs/releases/$VERSION.md")
+            # The app shows the version itself, so a leading `# Title` line is dropped.
+            notes=$(sed '1{/^# /d}' "src/docs/releases/$VERSION.md" | sed '/./,$!d')
           fi
           [ -n "$notes" ] || notes="Sukong $VERSION"
           entry() { # platform file kind
