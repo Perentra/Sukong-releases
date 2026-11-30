@@ -1,0 +1,182 @@
+# Builds Sukong from the `release` branch of the private source repository and
+# publishes the installers and the update feed (`latest.json`) here.
+#
+# This repository is public so its Actions runners are free and its release
+# files can be downloaded without a token. The source stays private: it is
+# checked out with SOURCE_TOKEN for the build and never committed here.
+# Source of truth for this file: packaging/releases-repo/ in the source repo
+# (docs/guides/releasing.md).
+#
+# Secrets:
+#   SOURCE_TOKEN                               read access to the source repo's contents
+#   CARGO_PACKAGER_SIGN_PRIVATE_KEY            minisign key the app checks updates with
+#   CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD   its password
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag or commit of the source repo to build
+        default: release
+      notes:
+        description: Release notes (markdown); empty uses the version's notes file or a default
+        default: ""
+  # A push to `release` in the private repo cannot start a run here, so this
+  # looks every 30 minutes for a version on `release` with no release yet.
+  schedule:
+    - cron: "17,47 * * * *"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  SOURCE_REPO: Perentra/Sukong-Remaster
+  CARGO_TERM_COLOR: always
+
+jobs:
+  plan:
+    name: Is there a version to release?
+    runs-on: ubuntu-latest
+    env:
+      # Until scripts/release-secrets.ps1 has run, the scheduled runs do nothing.
+      HAS_TOKEN: ${{ secrets.SOURCE_TOKEN != '' }}
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      sha: ${{ steps.version.outputs.sha }}
+      build: ${{ steps.version.outputs.build }}
+    steps:
+      - if: env.HAS_TOKEN != 'true'
+        run: echo "::notice::SOURCE_TOKEN is not set; nothing to build"
+      - if: env.HAS_TOKEN == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ inputs.ref || 'release' }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+          path: src
+          sparse-checkout: |
+            Cargo.toml
+            docs/releases
+          sparse-checkout-cone-mode: false
+      - id: version
+        if: env.HAS_TOKEN == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(sed -n '/^\[workspace.package\]/,/^\[/{s/^version *= *"\(.*\)"/\1/p}' src/Cargo.toml)
+          if [ -z "$version" ]; then echo "no [workspace.package] version in Cargo.toml" >&2; exit 1; fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "sha=$(git -C src rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          if gh release view "v$version" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "v$version is already released; bump the version in Cargo.toml to release again"
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    name: Build (${{ matrix.platform }})
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: windows-latest
+            platform: windows-x86_64
+            formats: nsis
+          - os: macos-latest
+            platform: macos-aarch64
+            formats: app,dmg
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ needs.plan.outputs.sha }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release
+      - name: Install cargo-packager
+        run: cargo install cargo-packager --locked --version 0.11.8
+      - name: Build
+        run: cargo build --release --locked -p sukong-gui -p sukong-cli
+      - name: Package and sign
+        env:
+          CARGO_PACKAGER_SIGN_PRIVATE_KEY: ${{ secrets.CARGO_PACKAGER_SIGN_PRIVATE_KEY }}
+          CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD: ${{ secrets.CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD }}
+        run: cargo packager --release -p sukong -f ${{ matrix.formats }}
+      - name: Collect
+        shell: bash
+        run: |
+          mkdir out
+          cd target/release
+          for f in *-setup.exe *-setup.exe.sig *.app.tar.gz *.app.tar.gz.sig *.dmg; do
+            [ -f "$f" ] && cp "$f" ../../out/
+          done
+          ls -la ../../out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.platform }}
+          path: out/
+          if-no-files-found: error
+
+  publish:
+    name: Publish v${{ needs.plan.outputs.version }}
+    needs: [plan, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ needs.plan.outputs.sha }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+          path: src
+          sparse-checkout: docs/releases
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+      - name: Write latest.json and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          NOTES_INPUT: ${{ inputs.notes }}
+        run: |
+          set -euo pipefail
+          tag="v$VERSION"
+          base="https://github.com/$GITHUB_REPOSITORY/releases/download/$tag"
+          notes="$NOTES_INPUT"
+          if [ -z "$notes" ] && [ -f "src/docs/releases/$VERSION.md" ]; then
+            notes=$(cat "src/docs/releases/$VERSION.md")
+          fi
+          [ -n "$notes" ] || notes="Sukong $VERSION"
+          entry() { # platform file kind
+            local file="$1/$2"
+            jq -n --arg url "$base/$2" --argjson bytes "$(stat -c%s "$file")" \
+              --arg sha256 "$(sha256sum "$file" | cut -d' ' -f1)" \
+              --arg signature "$(cat "$file.sig")" --arg kind "$3" \
+              '{url: $url, bytes: $bytes, sha256: $sha256, signature: $signature, kind: $kind}'
+          }
+          win=$(cd dist/windows-x86_64 && ls *-setup.exe)
+          mac=$(cd dist/macos-aarch64 && ls *.app.tar.gz)
+          jq -n --arg version "$VERSION" --arg notes "$notes" \
+            --arg pub_date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --argjson win "$(entry dist/windows-x86_64 "$win" nsis)" \
+            --argjson mac "$(entry dist/macos-aarch64 "$mac" app)" \
+            '{version: $version, notes: $notes, pub_date: $pub_date,
+              platforms: {"windows-x86_64": $win, "macos-aarch64": $mac}}' > latest.json
+          cat latest.json
+          prerelease=()
+          case "$VERSION" in *-*) prerelease=(--prerelease) ;; esac
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --title "Sukong $VERSION" \
+            --notes "$notes" "${prerelease[@]}" \
+            dist/windows-x86_64/* dist/macos-aarch64/* latest.json
