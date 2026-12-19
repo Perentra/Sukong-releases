@@ -1,16 +1,23 @@
-# Builds Sukong from the `release` branch of the private source repository and
-# publishes the installers and the update feed (`latest.json`) here.
+# Builds Sukong from the private source repository (Perentra/Sukong-Remaster)
+# on free public GitHub-hosted runners, uploads signed installers and latest.json
+# to Cloudflare R2, and notifies Sukong-backend via webhook.
 #
-# This repository is public so its Actions runners are free and its release
-# files can be downloaded without a token. The source stays private: it is
-# checked out with SOURCE_TOKEN for the build and never committed here.
-# Source of truth for this file: packaging/releases-repo/ in the source repo
-# (docs/guides/releasing.md).
+# This repository is public so its Actions runners are free. The source stays
+# private: it is checked out with SOURCE_TOKEN for the build and never
+# committed here.
+# Source of truth for this file: packaging/releases-repo/ in the source repo.
 #
-# Secrets:
-#   SOURCE_TOKEN                               read access to the source repo's contents
+# Required secrets (provision via scripts/release/setup-r2-secrets.ps1):
+#   SOURCE_TOKEN                               read access to Perentra/Sukong-Remaster
 #   CARGO_PACKAGER_SIGN_PRIVATE_KEY            minisign key the app checks updates with
 #   CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD   its password
+#   R2_ACCOUNT_ID                              Cloudflare Account ID
+#   R2_ACCESS_KEY_ID                           R2 API Token Access Key
+#   R2_SECRET_ACCESS_KEY                       R2 API Token Secret Key
+#   R2_BUCKET                                  R2 bucket name (e.g. sukong-releases)
+#   R2_PUBLIC_BASE_URL                         R2 public base URL (e.g. https://downloads.sukong.app)
+#   BACKEND_RELEASE_WEBHOOK_URL                Sukong-backend /api/v1/internal/releases/publish
+#   BACKEND_RELEASE_SECRET                     Shared secret for X-Release-Secret header
 name: Release
 
 on:
@@ -20,10 +27,12 @@ on:
         description: Branch, tag or commit of the source repo to build
         default: release
       notes:
-        description: Release notes (markdown); empty uses the version's notes file or a default
+        description: Release notes (markdown); empty uses tag/notes file or a default
         default: ""
-  # A push to `release` in the private repo cannot start a run here, so this
-  # looks every 30 minutes for a version on `release` with no release yet.
+  repository_dispatch:
+    types: [release]
+  # A push to `release` in the private repo cannot start a run here directly,
+  # so this also checks every 30 minutes for a new version on `release`.
   schedule:
     - cron: "17,47 * * * *"
 
@@ -43,11 +52,14 @@ jobs:
     name: Is there a version to release?
     runs-on: ubuntu-latest
     env:
-      # Until scripts/release-secrets.ps1 has run, the scheduled runs do nothing.
+      # Until secrets are provisioned, scheduled runs do nothing.
       HAS_TOKEN: ${{ secrets.SOURCE_TOKEN != '' }}
     outputs:
+      tag: ${{ steps.version.outputs.tag }}
       version: ${{ steps.version.outputs.version }}
       sha: ${{ steps.version.outputs.sha }}
+      channel: ${{ steps.version.outputs.channel }}
+      is_latest: ${{ steps.version.outputs.is_latest }}
       build: ${{ steps.version.outputs.build }}
     steps:
       - if: env.HAS_TOKEN != 'true'
@@ -56,26 +68,28 @@ jobs:
         if: env.HAS_TOKEN == 'true'
         env:
           TOKEN: ${{ secrets.SOURCE_TOKEN }}
+          TARGET_REF: ${{ inputs.ref || github.event.client_payload.ref || 'release' }}
         # Prints status codes only: these logs are public.
         run: |
           code() { curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $TOKEN" "https://api.github.com/$1"; }
           user=$(code user)
           repo=$(code "repos/$SOURCE_REPO")
-          branch=$(code "repos/$SOURCE_REPO/branches/${{ inputs.ref || 'release' }}")
+          branch=$(code "repos/$SOURCE_REPO/branches/$TARGET_REF")
           echo "token: $user, repo: $repo, branch: $branch"
           if [ "$user" != 200 ]; then
-            echo "::error::SOURCE_TOKEN is not a valid token (HTTP $user): set it again with the whole token"; exit 1
+            echo "::error::SOURCE_TOKEN is not a valid token (HTTP $user)"; exit 1
           fi
           if [ "$repo" != 200 ]; then
-            echo "::error::SOURCE_TOKEN cannot read $SOURCE_REPO (HTTP $repo): give it that repository with Contents read, owned by the Perentra organization, and approve it there if the organization asks"; exit 1
+            echo "::error::SOURCE_TOKEN cannot read $SOURCE_REPO (HTTP $repo)"; exit 1
           fi
       - if: env.HAS_TOKEN == 'true'
         uses: actions/checkout@v4
         with:
           repository: ${{ env.SOURCE_REPO }}
-          ref: ${{ inputs.ref || 'release' }}
+          ref: ${{ inputs.ref || github.event.client_payload.ref || 'release' }}
           token: ${{ secrets.SOURCE_TOKEN }}
           path: src
+          fetch-depth: 0
           sparse-checkout: |
             Cargo.toml
             docs/releases
@@ -84,33 +98,64 @@ jobs:
         if: env.HAS_TOKEN == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
+          INPUT_NOTES: ${{ inputs.notes || github.event.client_payload.notes || '' }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
+          set -euo pipefail
           version=$(sed -n '/^\[workspace.package\]/,/^\[/{s/^version *= *"\(.*\)"/\1/p}' src/Cargo.toml)
-          if [ -z "$version" ]; then echo "no [workspace.package] version in Cargo.toml" >&2; exit 1; fi
+          if [ -z "$version" ]; then
+            echo "no [workspace.package] version in Cargo.toml" >&2
+            exit 1
+          fi
+          tag="v$version"
+          sha=$(git -C src rev-parse HEAD)
+
+          channel="stable"
+          is_latest="true"
+          case "$version" in
+            *-*)
+              channel="beta"
+              is_latest="false"
+              ;;
+          esac
+
+          notes="$INPUT_NOTES"
+          if [ -z "$notes" ] && [ "$(git -C src cat-file -t "refs/tags/$tag" 2>/dev/null || true)" = "tag" ]; then
+            notes=$(git -C src for-each-ref "refs/tags/$tag" --format='%(contents)' | sed '/./,$!d')
+          fi
+          if [ -z "$notes" ] && [ -f "src/docs/releases/$version.md" ]; then
+            # The app shows the version itself, so a leading `# Title` line is dropped.
+            notes=$(sed '1{/^# /d}' "src/docs/releases/$version.md" | sed '/./,$!d')
+          fi
+          [ -n "$notes" ] || notes="Sukong $version"
+
+          mkdir -p .release-meta
+          printf '%s\n' "$notes" > .release-meta/release-notes.md
+
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "sha=$(git -C src rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-          if gh release view "v$version" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "v$version is already released; bump the version in Cargo.toml to release again"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+          echo "is_latest=$is_latest" >> "$GITHUB_OUTPUT"
+
+          if [ "$EVENT_NAME" = "schedule" ] && gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "$tag is already released; bump the version in Cargo.toml to release again"
             echo "build=false" >> "$GITHUB_OUTPUT"
           else
             echo "build=true" >> "$GITHUB_OUTPUT"
           fi
+      - if: steps.version.outputs.build == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-notes
+          path: .release-meta/release-notes.md
+          retention-days: 7
 
-  build:
-    name: Build (${{ matrix.platform }})
+  build-windows:
+    name: Build Windows (x64)
     needs: plan
     if: needs.plan.outputs.build == 'true'
-    strategy:
-      fail-fast: true
-      matrix:
-        include:
-          - os: windows-latest
-            platform: windows-x86_64
-            formats: nsis
-          - os: macos-latest
-            platform: macos-aarch64
-            formats: app,dmg
-    runs-on: ${{ matrix.os }}
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
         with:
@@ -124,77 +169,294 @@ jobs:
           key: release
       - name: Install cargo-packager
         run: cargo install cargo-packager --locked --version 0.11.8
-      - name: Build
+      - name: Build release binaries
         run: cargo build --release --locked -p sukong-gui -p sukong-cli
-      - name: Package and sign
+      - name: Package and sign NSIS installer
         env:
           CARGO_PACKAGER_SIGN_PRIVATE_KEY: ${{ secrets.CARGO_PACKAGER_SIGN_PRIVATE_KEY }}
           CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD: ${{ secrets.CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD }}
-        run: cargo packager --release -p sukong -f ${{ matrix.formats }}
-      - name: Collect
-        shell: bash
+        run: cargo packager --release -p sukong -f nsis
+      - name: Upload Windows artifacts to Cloudflare R2
+        shell: pwsh
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_PUBLIC_BASE_URL: ${{ secrets.R2_PUBLIC_BASE_URL }}
         run: |
-          mkdir out
-          cd target/release
-          for f in *-setup.exe *-setup.exe.sig *.app.tar.gz *.app.tar.gz.sig *.dmg; do
-            [ -f "$f" ] && cp "$f" ../../out/
-          done
-          ls -la ../../out
+          $ErrorActionPreference = "Stop"
+          $exe = Get-ChildItem -Path "target/release" -Filter "*-setup.exe" | Select-Object -First 1
+          if (-not $exe) { throw "NSIS setup .exe not found in target/release" }
+          $sigPath = "$($exe.FullName).sig"
+          if (-not (Test-Path $sigPath)) { throw "Signature file not found: $sigPath" }
+
+          $endpoint = "https://$($env:R2_ACCOUNT_ID).r2.cloudflarestorage.com"
+          $prefix = "s3://$($env:R2_BUCKET)/releases/$($env:TAG)"
+
+          aws s3 cp $exe.FullName "$prefix/$($exe.Name)" --endpoint-url $endpoint --cache-control "public, max-age=31536000, immutable"
+          aws s3 cp $sigPath "$prefix/$($exe.Name).sig" --endpoint-url $endpoint --cache-control "public, max-age=31536000, immutable"
+
+          $sha256 = (Get-FileHash -Path $exe.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          $bytes = [int64]$exe.Length
+          $sizeMb = [math]::Round($bytes / 1MB, 1)
+          $sig = (Get-Content -Path $sigPath -Raw).Trim()
+          $baseUrl = $env:R2_PUBLIC_BASE_URL.TrimEnd('/')
+
+          New-Item -ItemType Directory -Force -Path ".release-meta" | Out-Null
+          $meta = [ordered]@{
+            filename   = $exe.Name
+            url        = "$baseUrl/releases/$($env:TAG)/$($exe.Name)"
+            bytes      = $bytes
+            size_label = "$sizeMb MB"
+            sha256     = $sha256
+            signature  = $sig
+            kind       = "nsis"
+          }
+          $meta | ConvertTo-Json -Depth 4 | Set-Content -Path ".release-meta/windows-meta.json" -Encoding UTF8
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.platform }}
-          path: out/
-          if-no-files-found: error
+          name: windows-meta
+          path: .release-meta/windows-meta.json
+          retention-days: 7
 
-  publish:
-    name: Publish v${{ needs.plan.outputs.version }}
-    needs: [plan, build]
-    runs-on: ubuntu-latest
+  build-macos:
+    name: Build macOS (ARM64)
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
         with:
           repository: ${{ env.SOURCE_REPO }}
           ref: ${{ needs.plan.outputs.sha }}
           token: ${{ secrets.SOURCE_TOKEN }}
-          path: src
-          sparse-checkout: docs/releases
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
         with:
-          path: dist
-      - name: Write latest.json and publish
+          key: release
+      - name: Install cargo-packager
+        run: cargo install cargo-packager --locked --version 0.11.8
+      - name: Build release binaries
+        run: cargo build --release --locked -p sukong-gui -p sukong-cli
+      - name: Package and sign app + dmg
         env:
-          GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ needs.plan.outputs.version }}
-          NOTES_INPUT: ${{ inputs.notes }}
+          CARGO_PACKAGER_SIGN_PRIVATE_KEY: ${{ secrets.CARGO_PACKAGER_SIGN_PRIVATE_KEY }}
+          CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD: ${{ secrets.CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD }}
+        run: cargo packager --release -p sukong -f app,dmg
+      - name: Upload macOS artifacts to Cloudflare R2
+        shell: bash
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_PUBLIC_BASE_URL: ${{ secrets.R2_PUBLIC_BASE_URL }}
         run: |
           set -euo pipefail
-          tag="v$VERSION"
-          base="https://github.com/$GITHUB_REPOSITORY/releases/download/$tag"
-          notes="$NOTES_INPUT"
-          if [ -z "$notes" ] && [ -f "src/docs/releases/$VERSION.md" ]; then
-            # The app shows the version itself, so a leading `# Title` line is dropped.
-            notes=$(sed '1{/^# /d}' "src/docs/releases/$VERSION.md" | sed '/./,$!d')
+          TAR_FILE=$(ls target/release/*.app.tar.gz | head -n 1)
+          SIG_FILE="${TAR_FILE}.sig"
+          DMG_FILE=$(ls target/release/*.dmg | head -n 1)
+          [ -f "$TAR_FILE" ] || { echo "::error::Missing .app.tar.gz" >&2; exit 1; }
+          [ -f "$SIG_FILE" ] || { echo "::error::Missing .app.tar.gz.sig" >&2; exit 1; }
+          [ -f "$DMG_FILE" ] || { echo "::error::Missing .dmg" >&2; exit 1; }
+
+          TAR_NAME=$(basename "$TAR_FILE")
+          DMG_NAME=$(basename "$DMG_FILE")
+          ENDPOINT="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
+          PREFIX="s3://${R2_BUCKET}/releases/${TAG}"
+
+          aws s3 cp "$TAR_FILE" "$PREFIX/$TAR_NAME" --endpoint-url "$ENDPOINT" --cache-control "public, max-age=31536000, immutable"
+          aws s3 cp "$SIG_FILE" "$PREFIX/$TAR_NAME.sig" --endpoint-url "$ENDPOINT" --cache-control "public, max-age=31536000, immutable"
+          aws s3 cp "$DMG_FILE" "$PREFIX/$DMG_NAME" --endpoint-url "$ENDPOINT" --cache-control "public, max-age=31536000, immutable"
+
+          TAR_BYTES=$(stat -f%z "$TAR_FILE")
+          TAR_SHA=$(shasum -a 256 "$TAR_FILE" | awk '{print $1}')
+          TAR_SIG=$(cat "$SIG_FILE")
+
+          DMG_BYTES=$(stat -f%z "$DMG_FILE")
+          DMG_SHA=$(shasum -a 256 "$DMG_FILE" | awk '{print $1}')
+          DMG_SIZE_LABEL=$(awk -v b="$DMG_BYTES" 'BEGIN { printf "%.1f MB", b / 1048576 }')
+
+          BASE_URL="${R2_PUBLIC_BASE_URL%/}"
+          mkdir -p .release-meta
+          jq -n \
+            --arg tar_name "$TAR_NAME" \
+            --arg tar_url "$BASE_URL/releases/$TAG/$TAR_NAME" \
+            --argjson tar_bytes "$TAR_BYTES" \
+            --arg tar_sha "$TAR_SHA" \
+            --arg tar_sig "$TAR_SIG" \
+            --arg dmg_name "$DMG_NAME" \
+            --arg dmg_url "$BASE_URL/releases/$TAG/$DMG_NAME" \
+            --argjson dmg_bytes "$DMG_BYTES" \
+            --arg dmg_sha "$DMG_SHA" \
+            --arg dmg_size_label "$DMG_SIZE_LABEL" \
+            '{
+              updater: {
+                filename: $tar_name,
+                url: $tar_url,
+                bytes: $tar_bytes,
+                sha256: $tar_sha,
+                signature: $tar_sig,
+                kind: "app"
+              },
+              dmg: {
+                filename: $dmg_name,
+                url: $dmg_url,
+                bytes: $dmg_bytes,
+                sha256: $dmg_sha,
+                size_label: $dmg_size_label
+              }
+            }' > .release-meta/macos-meta.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-meta
+          path: .release-meta/macos-meta.json
+          retention-days: 7
+
+  publish:
+    name: Publish v${{ needs.plan.outputs.version }} to R2 & Backend
+    needs: [plan, build-windows, build-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: .release-meta
+      - name: Generate latest.json, upload to R2, notify Backend, and tag GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          CHANNEL: ${{ needs.plan.outputs.channel }}
+          IS_LATEST: ${{ needs.plan.outputs.is_latest }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          BACKEND_RELEASE_WEBHOOK_URL: ${{ secrets.BACKEND_RELEASE_WEBHOOK_URL }}
+          BACKEND_RELEASE_SECRET: ${{ secrets.BACKEND_RELEASE_SECRET }}
+        run: |
+          set -euo pipefail
+          NOTES=$(cat .release-meta/release-notes/release-notes.md)
+          SUMMARY=$(printf '%s\n' "$NOTES" | awk 'NF { gsub(/^[#*-]+[[:space:]]*/, ""); print; exit }')
+          [ -n "$SUMMARY" ] || SUMMARY="Sukong $VERSION"
+          PUB_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+
+          WIN_JSON=.release-meta/windows-meta/windows-meta.json
+          MAC_JSON=.release-meta/macos-meta/macos-meta.json
+
+          jq -n \
+            --arg version "$VERSION" \
+            --arg notes "$NOTES" \
+            --arg pub_date "$PUB_DATE" \
+            --slurpfile win "$WIN_JSON" \
+            --slurpfile mac "$MAC_JSON" \
+            '{
+              version: $version,
+              notes: $notes,
+              pub_date: $pub_date,
+              platforms: {
+                "windows-x86_64": {
+                  url: $win[0].url,
+                  bytes: $win[0].bytes,
+                  sha256: $win[0].sha256,
+                  signature: $win[0].signature,
+                  kind: $win[0].kind
+                },
+                "macos-aarch64": {
+                  url: $mac[0].updater.url,
+                  bytes: $mac[0].updater.bytes,
+                  sha256: $mac[0].updater.sha256,
+                  signature: $mac[0].updater.signature,
+                  kind: $mac[0].updater.kind
+                }
+              }
+            }' > latest.json
+
+          ENDPOINT="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
+          aws s3 cp latest.json "s3://${R2_BUCKET}/releases/${TAG}/latest.json" \
+            --endpoint-url "$ENDPOINT" \
+            --content-type "application/json" \
+            --cache-control "public, max-age=31536000, immutable"
+
+          if [ "$CHANNEL" = "stable" ]; then
+            FEED_KEY="releases/latest.json"
+          else
+            FEED_KEY="releases/beta.json"
           fi
-          [ -n "$notes" ] || notes="Sukong $VERSION"
-          entry() { # platform file kind
-            local file="$1/$2"
-            jq -n --arg url "$base/$2" --argjson bytes "$(stat -c%s "$file")" \
-              --arg sha256 "$(sha256sum "$file" | cut -d' ' -f1)" \
-              --arg signature "$(cat "$file.sig")" --arg kind "$3" \
-              '{url: $url, bytes: $bytes, sha256: $sha256, signature: $signature, kind: $kind}'
-          }
-          win=$(cd dist/windows-x86_64 && ls *-setup.exe)
-          mac=$(cd dist/macos-aarch64 && ls *.app.tar.gz)
-          jq -n --arg version "$VERSION" --arg notes "$notes" \
-            --arg pub_date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-            --argjson win "$(entry dist/windows-x86_64 "$win" nsis)" \
-            --argjson mac "$(entry dist/macos-aarch64 "$mac" app)" \
-            '{version: $version, notes: $notes, pub_date: $pub_date,
-              platforms: {"windows-x86_64": $win, "macos-aarch64": $mac}}' > latest.json
-          cat latest.json
+          aws s3 cp latest.json "s3://${R2_BUCKET}/${FEED_KEY}" \
+            --endpoint-url "$ENDPOINT" \
+            --content-type "application/json" \
+            --cache-control "public, max-age=60, must-revalidate"
+
+          IS_LATEST_BOOL=false
+          if [ "$IS_LATEST" = "true" ]; then
+            IS_LATEST_BOOL=true
+          fi
+
+          jq -n \
+            --arg version "$TAG" \
+            --arg channel "$CHANNEL" \
+            --arg title "Sukong $VERSION" \
+            --arg summary "$SUMMARY" \
+            --arg release_notes "$NOTES" \
+            --arg released_at "$PUB_DATE" \
+            --argjson is_latest "$IS_LATEST_BOOL" \
+            --slurpfile win "$WIN_JSON" \
+            --slurpfile mac "$MAC_JSON" \
+            '{
+              version: $version,
+              channel: $channel,
+              title: $title,
+              summary: $summary,
+              release_notes: $release_notes,
+              is_latest: $is_latest,
+              is_published: true,
+              released_at: $released_at,
+              artifacts: [
+                {
+                  platform: "windows",
+                  arch: "x64",
+                  filename: $win[0].filename,
+                  download_url: $win[0].url,
+                  sha256: $win[0].sha256,
+                  size_label: $win[0].size_label,
+                  verify_cmd: ("certutil -hashfile " + $win[0].filename + " SHA256")
+                },
+                {
+                  platform: "macos",
+                  arch: "arm64",
+                  filename: $mac[0].dmg.filename,
+                  download_url: $mac[0].dmg.url,
+                  sha256: $mac[0].dmg.sha256,
+                  size_label: $mac[0].dmg.size_label,
+                  verify_cmd: ("shasum -a 256 " + $mac[0].dmg.filename)
+                }
+              ]
+            }' > be-release-payload.json
+
+          curl -fsS -X POST "$BACKEND_RELEASE_WEBHOOK_URL" \
+            -H "Content-Type: application/json" \
+            -H "X-Release-Secret: $BACKEND_RELEASE_SECRET" \
+            --data-binary @be-release-payload.json
+
+          # Record lightweight release marker on GitHub Releases so scheduled runs
+          # know this version was already published.
           prerelease=()
-          case "$VERSION" in *-*) prerelease=(--prerelease) ;; esac
-          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --title "Sukong $VERSION" \
-            --notes "$notes" "${prerelease[@]}" \
-            dist/windows-x86_64/* dist/macos-aarch64/* latest.json
+          if [ "$CHANNEL" != "stable" ]; then
+            prerelease=(--prerelease)
+          fi
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" latest.json --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "Sukong $VERSION" \
+              --notes "$NOTES" "${prerelease[@]}" latest.json
+          fi
+
+          echo "Published $TAG ($CHANNEL) to R2 ($FEED_KEY) and Sukong-backend."
