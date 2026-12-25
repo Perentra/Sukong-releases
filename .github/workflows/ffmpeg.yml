@@ -1,0 +1,145 @@
+# Builds the ffmpeg that Sukong downloads as its component `ffmpeg-lgpl`, and
+# publishes it as the release `ffmpeg-<version>-<build>` of this repository.
+# What goes into it: ffmpeg/versions.sh. How to publish a new one:
+# docs/guides/releasing.md in the source repo.
+# Source of truth for this file: packaging/releases-repo/ in the source repo.
+#
+# Apart from release.yml on purpose: nothing here reads a secret or the
+# private source. The build jobs run code from elsewhere, so their token can
+# only read this repository; `publish`, whose token can write to it, runs none.
+#
+# A push to any branch builds and checks. Only `main` publishes, and never
+# over a build that is out: Sukong knows each archive by its sha256.
+name: ffmpeg
+
+on:
+  push:
+    paths:
+      - ffmpeg/**
+      - .github/workflows/ffmpeg.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ffmpeg-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  build:
+    name: Build for ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: windows-x86_64
+            runner: windows-latest
+            shell: C:\msys64\usr\bin\bash.exe -leo pipefail {0}
+          - target: macos-aarch64
+            runner: macos-26
+            shell: bash
+          - target: macos-x86_64
+            runner: macos-26-intel
+            shell: bash
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
+    env:
+      # Which of MSYS2's toolchains its shell uses, and that it stays here.
+      MSYSTEM: UCRT64
+      CHERE_INVOKING: 1
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Install the tools (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        # The first update may replace MSYS2's own runtime, which ends its shell.
+        run: |
+          $packages = 'gcc nasm pkgconf meson ninja amf-headers libvpl openh264 zlib' -split ' ' |
+            ForEach-Object { "mingw-w64-ucrt-x86_64-$_" }
+          foreach ($what in '-Syuu', '-Syuu', "-S --needed base-devel git $packages") {
+            C:\msys64\usr\bin\bash.exe -lc "pacman --noconfirm $what"
+          }
+          exit $LASTEXITCODE
+      # Ninja and pkg-config come with the image. Meson is not taken from
+      # Homebrew, which no longer builds its Python for Intel.
+      - name: Install the tools (macOS)
+        if: runner.os == 'macOS'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+        run: |
+          python3 -m venv "$RUNNER_TEMP/meson"
+          "$RUNNER_TEMP/meson/bin/pip" install meson==1.13.1
+          echo "$RUNNER_TEMP/meson/bin" >>"$GITHUB_PATH"
+          [ "$(uname -m)" = arm64 ] || brew install nasm
+      - name: Build
+        run: bash ffmpeg/build.sh "$TARGET" 2>&1 | tee log.txt
+        env:
+          TARGET: ${{ matrix.target }}
+      - name: Check
+        run: bash ffmpeg/check.sh "$TARGET" build/ffmpeg-*.tar.gz 2>&1 | tee log.txt
+        env:
+          TARGET: ${{ matrix.target }}
+          CHECK_URL: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/ffmpeg/test/av1-8bit.mp4
+      # GitHub shows logs only to people who are signed in, this to everyone.
+      - name: Show what failed
+        if: failure()
+        run: |
+          [ -f log.txt ] || exit 0
+          echo "::error title=The end of the log::$(tail -n 40 log.txt | tr -d '\r' | sed 's/%/%25/g' | awk '{ printf "%s%%0A", $0 }')"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ matrix.target }}
+          path: build/ffmpeg-*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish
+    if: github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: files
+          merge-multiple: true
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          . ffmpeg/versions.sh
+          tag=ffmpeg-$FFMPEG-$BUILD
+          case $(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null || true) in
+            false)
+              echo "::notice::$tag is already out. To publish this one, raise BUILD in ffmpeg/versions.sh."
+              exit 0
+              ;;
+            # Left by a run that was stopped while it uploaded.
+            true) gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --yes ;;
+          esac
+          cd files
+          [ "$(ls "$tag"-*.tar.gz | wc -l)" -eq 3 ] || { ls; echo "expected three builds of $tag"; exit 1; }
+          # The LGPL asks for the source beside the programs.
+          curl -fsSL --retry 3 -O "$FFMPEG_URL"
+          echo "$FFMPEG_SHA256  ${FFMPEG_URL##*/}" | sha256sum -c -
+          sha256sum ffmpeg-* >SHA256SUMS
+          cat SHA256SUMS
+          # Not the latest release: that one is Sukong's own. The tag is for the
+          # commit that built these, whatever `main` got since.
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --latest=false --target "$GITHUB_SHA" \
+            --title "ffmpeg $FFMPEG for Sukong, build $BUILD" --notes-file - ./* <<EOF
+          The ffmpeg and ffprobe that Sukong installs as a component. Sukong downloads the right file by itself; to get Sukong, see [the latest release](https://github.com/$GITHUB_REPOSITORY/releases/latest).
+
+          FFmpeg $FFMPEG with dav1d $DAV1D, which reads AV1 video. LGPL 2.1 or later, with no GPL and no non-free part. \`SOURCE.txt\` in each archive names everything linked in; the source is \`${FFMPEG_URL##*/}\` below and [ffmpeg/](https://github.com/$GITHUB_REPOSITORY/tree/$tag/ffmpeg), which built it.
+          EOF
